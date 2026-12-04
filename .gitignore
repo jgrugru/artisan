@@ -4,7 +4,7 @@ src/dist*/
 src/.pydevproject
 src/artisan-mac-*.dmg
 src/artisan-win-*-setup.exe
-
+.serena/
 # Virtual environments
 venv/
 .venv/
