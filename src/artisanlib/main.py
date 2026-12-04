@@ -1442,7 +1442,7 @@ class ApplicationWindow(QMainWindow):
         'seriallog', 'ser', 'modbus', 'extraMODBUStemps', 'extraMODBUStx', 's7', 'extraS7tx', 'ws', 'extraser', 'extracomport', 'extrabaudrate',
         'extrabytesize', 'extraparity', 'extrastopbits', 'extratimeout', 'hottop', 'santokerHost', 'santokerPort', 'santokerSerial', 'santokerBLE', 'santokerEventFlags', 'santoker', 'santokerR', 'lebrew_roastseeNEXT', 'thermoworksBlueDOT', 'fujipid', 'dtapid', 'pidcontrol', 'soundflag', 'recentRoasts', 'maxRecentRoasts',
         'mugmaHost','mugmaPort', 'mugma', 'mugma_default_host', 'shelly_3EMPro_host', 'shelly_PlusPlug_host',
-        'kaleido_default_host', 'kaleidoHost', 'kaleidoPort', 'kaleidoSerial', 'kaleidoPID', 'kaleido', 'kaleidoEventFlags', 'colorTrack_mean_window_size', 'colorTrack_median_window_size', 'ikawa', 'sr900',
+        'kaleido_default_host', 'kaleidoHost', 'kaleidoPort', 'kaleidoSerial', 'kaleidoPID', 'kaleido', 'kaleidoIdle', 'kaleidoEventFlags', 'colorTrack_mean_window_size', 'colorTrack_median_window_size', 'ikawa', 'sr900',
         'lcdpaletteB', 'lcdpaletteF', 'extraeventsbuttonsflags', 'extraeventslabels', 'extraeventbuttoncolor', 'extraeventsactionstrings',
         'extraeventbuttonround', 'block_quantification_sampling_ticks', 'sampling_seconds_to_block_quantifiction', 'sampling_ticks_to_block_quantifiction', 'extraeventsactionslastvalue',
         'org_extradevicesettings', 'eventslidervalues', 'eventslidervisibilities', 'eventsliderKeyboardControl', 'eventsliderAlternativeLayout_default',
@@ -1830,6 +1830,7 @@ class ApplicationWindow(QMainWindow):
         self.kaleidoSerial:bool = False # if True connection is via the main serial port
         self.kaleidoPID:bool = True # if True the external Kaleido PID is operated, otherwise the internal Artisan PID is active
         self.kaleido:KaleidoPort|None = None # holds the Kaleido instance created on connect; reset to None on disconnect
+        self.kaleidoIdle:KaleidoPort|None = None # holds the Kaleido instance whose serial connection is kept open while sampling is off
         self.kaleidoEventFlags:list[bool] = [False, False, False, False, False, False, False ] # CHARGE, DRY, FCs, FCe, SCs, SCe, DROP
 
         # Orbiter
@@ -18002,6 +18003,12 @@ class ApplicationWindow(QMainWindow):
             try:
                 res:str|None = self.kaleido.send_request(target, value, timeout=self.kaleido.send_button_timeout)
                 QApplication.processEvents() # let's consume events received after blocking
+                if target == 'HS' and res is not None and not toBool(res):
+                    # with heating on the machine keeps the drum at its minimum speed ignoring lower settings and does not
+                    # lower it once heating is switched off, thus the drum slider value is send again
+                    for n, cmd in enumerate(self.eventslidercommands):
+                        if cmd.startswith('kaleido(RC'):
+                            self.sliderReleased(n, force=True)
                 if res is not None:
                     try:
                         try:
@@ -19785,10 +19792,10 @@ class ApplicationWindow(QMainWindow):
             self.updateControlsVisibility()
             self.updateReadingsLCDsVisibility() # update visibility of reading LCD based on the users preference
 
-            if filename is None and self.full_screen_mode_active:
-                self.showFullScreen()
-                if self.fullscreenAction is not None and not (platform.system() == 'Darwin' and self.qmc.locale_str == 'en'):
-                    self.fullscreenAction.setChecked(True)
+            if filename is None:
+                # never start in full screen mode, whatever window state was saved on quit (restoreGeometry restores it too)
+                self.full_screen_mode_active = False
+                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowFullScreen)
 
             if filename is None and self.plus_account is not None:
                 try:
@@ -21578,6 +21585,10 @@ class ApplicationWindow(QMainWindow):
                 # disconnect Mugma
                 self.mugma.stop()
                 self.mugma = None
+        if self.kaleidoIdle is not None:
+            # close the Kaleido serial connection kept open while sampling is off
+            self.kaleidoIdle.stop()
+            self.kaleidoIdle = None
 
         if self.qmc.flagon:
             self.qmc.ToggleMonitor()

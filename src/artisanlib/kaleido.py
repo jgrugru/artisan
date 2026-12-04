@@ -28,12 +28,14 @@
 __lazy_modules__ = { 'asyncio', 'websockets', 'pymodbus.transport.serialtransport' }
 
 import asyncio
+import re
 import websockets
 from pymodbus.transport.serialtransport import create_serial_connection # patched pyserial-asyncio
 
 import logging
 from collections.abc import Callable
 from functools import partial
+from threading import current_thread, main_thread
 from typing import Final,  TypedDict, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
 from artisanlib.util import encodeLocalStrict
 from artisanlib.atypes import SerialSettings, ProfileData
 from artisanlib.async_comm import AsyncLoopThread
+from artisanlib.kaleido_rfcomm import rfcomm_lookup, open_rfcomm_connection, wait_on_main
 
 _log: Final[logging.Logger] = logging.getLogger(__name__)
 
@@ -62,13 +65,18 @@ class KaleidoPort:
 
     __slots__ = [ '_asyncLoopThread', '_write_queue', '_running', '_default_data_stream', '_ping_timeout', '_open_timeout', '_init_timeout',
             '_send_timeout', '_read_timeout', '_ping_retry_delay', '_reconnect_delay', 'send_button_timeout', '_single_await_var_prefix',
-            '_state', '_pending_requests', '_logging' ]
+            '_state', '_pending_requests', '_logging', '_mode', '_serial', '_idle', '_rfcomm', '_handshake_ping_timeout',
+            '_probe_timeout', '_probe_attempts', '_rfcomm_open_timeout', '_rfcomm_retry_delay', '_replay_window' ]
 
     def __init__(self) -> None:
         # internals
         self._asyncLoopThread: AsyncLoopThread|None     = None  # the asyncio AsyncLoopThread object
         self._write_queue: asyncio.Queue[str]|None      = None  # the write queue
         self._running:bool                              = False # while True we keep running the thread
+        self._mode:str                                  = 'C'   # the temperature mode sent on (re)connect
+        self._serial:SerialSettings|None                = None  # the serial settings in use, None in WebSocket mode
+        self._idle:bool                                 = False # True while sampling is off but the serial connection is kept open
+        self._rfcomm:bool                               = False # True while the serial connection is an RFCOMM channel (replies arrive on the main run loop)
 
         self._default_data_stream:Final[str] = 'A0'
         self._open_timeout:Final[float] = 6      # in seconds
@@ -78,6 +86,17 @@ class KaleidoPort:
         self._read_timeout:Final[float] = 5      # in seconds
         self._ping_retry_delay:Final[float] = 1  # in seconds
         self._reconnect_delay:Final[float] = 0.5 # in seconds
+        # serial: the first ping reply after opening the port arrives up to ~2.2s late, thus each handshake ping awaits it that long
+        self._handshake_ping_timeout:Final[float] = 3 # in seconds
+        # serial: after _read_timeout of silence while sampling the open port is probed _probe_attempts times, each awaiting any reply
+        # for _probe_timeout, before the port is closed (closing wedges Bluetooth serial ports of machines like the Kaleido M2 Lite)
+        self._probe_timeout:Final[float] = 2.5   # in seconds
+        self._probe_attempts:Final[int] = 3
+        # serial via RFCOMM: opening while the Bluetooth link is down fails after 3-17s; quick failures are retried after a pause
+        self._rfcomm_open_timeout:Final[float] = 20 # in seconds
+        self._rfcomm_retry_delay:Final[float] = 2   # in seconds
+        # serial: commands issued while reconnecting are send after the reconnect if it took at most this long
+        self._replay_window:Final[float] = 60    # in seconds
 
         self.send_button_timeout:Final[float] = 1.2  # in seconds
 
@@ -385,16 +404,40 @@ class KaleidoPort:
 
 
     async def serial_handle_reads(self, reader: asyncio.StreamReader) -> None:
+        probes:int = 0 # number of probes sent since the last received line
+        last_controls:str = ''
         while self._running:
-            res = await asyncio.wait_for(reader.readline(), timeout=self._read_timeout)
+            try:
+                res = await asyncio.wait_for(reader.readline(), timeout=(self._probe_timeout if probes else self._read_timeout))
+            except TimeoutError:
+                if self._idle:
+                    # while sampling is off nothing is requested, thus silence is expected
+                    probes = 0
+                    continue
+                if probes >= self._probe_attempts:
+                    raise
+                # probe the open port instead of reconnecting as a closed /dev/cu Bluetooth serial port does not answer anymore once reopened
+                # without TU getBTET never requests data, thus a missing TU is requested instead of a ping
+                probes += 1
+                _log.debug('no data received, probing (%s/%s)', probes, self._probe_attempts)
+                if self._write_queue is not None:
+                    await self._write_queue.put(self.create_msg('PI') if self.get_state('TU') is not None else self.create_msg('TU', self._mode))
+                continue
+            if not res:
+                raise ConnectionError('serial port closed (EOF)')
+            probes = 0
             message:str = str(res, 'utf-8').strip()
-            if self._logging:
+            # control state (everything but the temperatures) is always logged when it changes, to trace what the machine did
+            controls:str = re.sub(r'(BT|ET|AT):[^,}]*,?', '', message)
+            if self._logging or controls != last_controls:
                 _log.info('received: %s',message)
+            last_controls = controls
             await self.process_message(message.strip())
 
     async def serial_write(self, writer: asyncio.StreamWriter, message: str) -> None:
-        if self._logging:
-            _log.info('write: %s',message)
+        if self._logging or not message.startswith('{[RD'):
+            # commands (everything but the data requests) are always logged
+            _log.info('write: %s',message.strip())
         writer.write(str.encode(message))
         await asyncio.wait_for(writer.drain(), timeout=self._send_timeout)
 
@@ -404,64 +447,92 @@ class KaleidoPort:
             await self.serial_write(writer, message)
             message = await queue.get()
 
+    # reads and registers lines until a message (containing a value for var expect, if given) is received
+    # lines received before (like a late reply to an earlier ping) are registered, but not taken as the reply
+    async def serial_read_reply(self, reader: asyncio.StreamReader, expect:str|None) -> None:
+        while True:
+            res:bytes = await reader.readline()
+            if not res:
+                raise ConnectionError('serial port closed (EOF)')
+            response:str = str(res, 'utf-8').strip()
+            if self._logging:
+                _log.info('received: %s',response)
+            await self.process_message(response)
+            if response.startswith('{') and response.endswith('}') and (expect is None or f',{expect}:' in response):
+                return
+
     # write aside of the write queue and directly await response
-    async def serial_write_process(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, message: str) -> None:
+    async def serial_write_process(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, message: str,
+                expect:str|None = None, timeout:float|None = None) -> None:
         if self._logging:
             _log.info('serial_write_process(%s)',message)
         await asyncio.wait_for(self.serial_write(writer, message), self._send_timeout)
-        res:bytes = await asyncio.wait_for(reader.readline(), self._ping_timeout)
-        response:str = str(res, 'utf-8')
-        # register response
-        await self.process_message(response.strip())
+        await asyncio.wait_for(self.serial_read_reply(reader, expect), (self._ping_timeout if timeout is None else timeout))
 
     # to initialize the connection we first successfully ping and then set the temperature mode
     # during initialization we are not yet using the async write queue and the read handler
+    # each message awaits its reply before the next is send as the machine drops messages send back-to-back
+    # raises TimeoutError if no ping got answered within _init_timeout
     async def serial_initialize(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, mode:str) -> None:
-        while self._running:
+        async def ping() -> None:
+            while self._running and self.get_state('sid') is None:
+                try:
+                    await self.serial_write_process(reader, writer, self.create_msg('PI'), timeout=self._handshake_ping_timeout)
+                except TimeoutError:
+                    _log.debug('ping response timeout')
+        await asyncio.wait_for(ping(), self._init_timeout)
+        # a late reply to a resent ping arrives before the TU reply and is skipped by awaiting a reply containing TU,
+        # thus no stale reply is left to be taken as the SC reply
+        # without TU getBTET never requests data, thus TU is retried once (and later requested by serial_handle_reads)
+        for _ in range(2):
             try:
-                # send PING
-                await self.serial_write_process(reader, writer, self.create_msg('PI'))
-            except TimeoutError:
-                _log.debug('ping response timeout')
-            # check if response is ok
-            if self.get_state('sid') is not None:
+                await self.serial_write_process(reader, writer, self.create_msg('TU', mode), expect='TU')
                 break
-            # otherwise repeat in one second
-            await asyncio.sleep(self._ping_retry_delay)
-        try:
-            # ping was successful, now we send the temperature mode
-            await self.serial_write_process(reader, writer, self.create_msg('TU', mode))
-        except TimeoutError:
-            _log.debug('TU response timeout')
+            except TimeoutError:
+                _log.debug('TU response timeout')
         # send SC (start guard)
         try:
-            # ping was successful, now we send the safe guard
             await self.serial_write_process(reader, writer, self.create_msg('SC', 'AR'))
         except TimeoutError:
             _log.debug('SC AR timeout')
 
-    async def serial_connect(self, mode:str, serial:SerialSettings,
+    async def serial_connect(self, serial:SerialSettings,
                 connected_handler:Callable[[], None]|None = None,
                 disconnected_handler:Callable[[], None]|None = None) -> None:
 
         writer:asyncio.StreamWriter|None = None
+        # a macOS Bluetooth serial port (/dev/cu.<name>) does not answer anymore once closed and reopened,
+        # thus a paired Bluetooth device behind it is talked to via an RFCOMM channel instead
+        rfcomm:tuple[str, int]|None = await rfcomm_lookup(serial['port'])
+        self._rfcomm = rfcomm is not None
+        lost_at:float|None = None # time the connection was lost, None while connected
         while self._running:
+            writer = None
+            opened:bool = False
             try:
-                _log.debug('connecting to %s@%s ...',serial['port'],serial['baudrate'])
-
-                connect = self.open_serial_connection(
-                        url=serial['port'],
-                        baudrate=serial['baudrate'],
-                        bytesize=serial['bytesize'],
-                        stopbits=serial['stopbits'],
-                        parity=serial['parity'],
-                        timeout=serial['timeout'])
-                # Wait for 2 seconds, then raise TimeoutError
-                reader, writer = await asyncio.wait_for(connect, timeout=self._open_timeout)
+                if rfcomm is not None:
+                    _log.debug('connecting to %s via RFCOMM channel %s ...',rfcomm[0],rfcomm[1])
+                    reader, writer = await asyncio.wait_for(open_rfcomm_connection(*rfcomm), timeout=self._rfcomm_open_timeout)
+                else:
+                    _log.debug('connecting to %s@%s ...',serial['port'],serial['baudrate'])
+                    connect = self.open_serial_connection(
+                            url=serial['port'],
+                            baudrate=serial['baudrate'],
+                            bytesize=serial['bytesize'],
+                            stopbits=serial['stopbits'],
+                            parity=serial['parity'],
+                            timeout=serial['timeout'])
+                    # Wait for 2 seconds, then raise TimeoutError
+                    reader, writer = await asyncio.wait_for(connect, timeout=self._open_timeout)
+                opened = True
 
                 if writer is not None: # pyright:ignore[reportUnnecessaryComparison] # reader is never None!
-                    self._write_queue = asyncio.Queue()
-                    await asyncio.wait_for(self.serial_initialize(reader, writer, mode), timeout=self._init_timeout)
+                    # commands issued while reconnecting (eg. drum off) are kept and send after the handshake,
+                    # unless the outage was long (the machine might have been restarted in between)
+                    if self._write_queue is None or (lost_at is not None and asyncio.get_running_loop().time() - lost_at > self._replay_window):
+                        self._write_queue = asyncio.Queue()
+                    await self.serial_initialize(reader, writer, self._mode)
+                    lost_at = None
 
                     _log.debug('connected')
                     if connected_handler is not None:
@@ -487,13 +558,8 @@ class KaleidoPort:
             except Exception as e: # pylint: disable=broad-except
                 _log.error(e)
             finally:
-                if self._write_queue is not None:
-                    try:
-                        while not self._write_queue.empty():
-                            self._write_queue.get_nowait()
-                            self._write_queue.task_done()
-                    except Exception as e: # pylint: disable=broad-except
-                        _log.error(e)
+                if lost_at is None:
+                    lost_at = asyncio.get_running_loop().time()
                 if writer is not None:
                     try:
                         writer.transport.close()
@@ -515,7 +581,13 @@ class KaleidoPort:
                 except Exception as e: # pylint: disable=broad-except
                     _log.exception(e)
 
-            await asyncio.sleep(self._reconnect_delay)
+            if self._idle:
+                # sampling is off: do not reopen the port in the background; the next start() connects freshly
+                self._running = False
+                break
+
+            # a failed RFCOMM open (eg. device out of range) is retried after a pause to not spin
+            await asyncio.sleep(self._reconnect_delay if opened or rfcomm is None else self._rfcomm_retry_delay)
 
 
     # send message interface
@@ -594,6 +666,9 @@ class KaleidoPort:
                 task = self.write_await(msg, variable, await_var, send_timeout)
                 future = asyncio.run_coroutine_threadsafe(task, self._asyncLoopThread.loop)
                 try:
+                    if self._rfcomm and current_thread() is main_thread():
+                        # RFCOMM replies are delivered on the main run loop, thus it has to run while the main thread waits
+                        return wait_on_main(future)
                     return future.result()
                 except TimeoutError:
                     # the coroutine took too long, cancelling the task...
@@ -619,6 +694,9 @@ class KaleidoPort:
             # initialize data structures
             self._state = {}
             self._pending_requests = {}
+            self._mode = mode
+            self._serial = serial
+            self._idle = False
 
             _log.debug('start sampling')
             if self._asyncLoopThread is None:
@@ -630,20 +708,52 @@ class KaleidoPort:
                 coro = self.ws_connect(mode, host, port, path,
                     connected_handler, disconnected_handler)
             else:
-                coro = self.serial_connect(mode, serial,
+                coro = self.serial_connect(serial,
                     connected_handler, disconnected_handler)
             asyncio.run_coroutine_threadsafe(coro, self._asyncLoopThread.loop)
         except Exception as e:  # pylint: disable=broad-except
             _log.exception(e)
 
-    def stop(self) -> None:
+    # if keep_serial is set and a serial connection is established, the connection is kept open (idle) to be reused by resume()
+    # some machines (like the Kaleido M2 Lite over Bluetooth serial) do not answer anymore on a reopened port once it got closed
+    # returns True if the connection was kept open
+    def stop(self, keep_serial:bool = False) -> bool:
         _log.debug('stop sampling')
-        # send "end safety guard"
-        self.send_request('CL','AR','SN', 2*self._send_timeout, True)
+        connected:bool = self.get_state('sid') is not None
+        if not self._idle:
+            # send "end safety guard"
+            self.send_request('CL','AR','SN', 2*self._send_timeout, True)
+        self.resetReadings()
+        if keep_serial and connected and self._running and self._serial is not None and self._asyncLoopThread is not None:
+            self._idle = True
+            _log.debug('serial connection kept open')
+            return True
+        self._idle = False
         self._running = False
         self._asyncLoopThread = None
         self._write_queue = None
-        self.resetReadings()
+        return False
+
+    # reuses a serial connection kept open by stop(keep_serial=True) if the serial settings did not change and the machine still answers a ping
+    # on success the start sequence of a fresh connection (PI, TU, SC AR) is replayed; returns False if the connection cannot be reused
+    def resume(self, mode:str, serial:SerialSettings|None) -> bool:
+        if not (self._idle and self._running and serial == self._serial):
+            return False
+        _log.debug('resume sampling')
+        self._state = {}
+        self._pending_requests = {}
+        # each reply is awaited before the next message is send as the machine drops messages send back-to-back
+        # without the TU reply getBTET never requests data, thus TU is retried once
+        # an idle link can take longer to answer the first message than _ping_timeout
+        if (self.send_request('PI', var='sid', timeout=self._handshake_ping_timeout) is None or
+                (self.send_request('TU', mode, timeout=self._ping_timeout) or
+                 self.send_request('TU', mode, timeout=self._ping_timeout)) is None):
+            _log.debug('kept connection does not answer')
+            return False
+        self._mode = mode
+        self._idle = False
+        self.send_request('SC', 'AR', 'SN', self._ping_timeout, True)
+        return True
 
 
 

@@ -13004,6 +13004,11 @@ class tgraphcanvas(QObject):
                 self.aw.pidcontrol.confSoftwarePID(reset=True) # we initialize the software pid (iTerm=0, derivative filter cleared and conf. with current sampling rate)
                 self.aw.pidcontrol.setSV(self.aw.sliderSV.value())
 
+            # close a Kaleido serial connection kept open on OFF that is not going to be reused
+            if self.aw.kaleidoIdle is not None and (bool(self.aw.simulator) or self.device != 138):
+                self.aw.kaleidoIdle.stop()
+                self.aw.kaleidoIdle = None
+
             # ADD DEVICE: # start communication/connect
             if not bool(self.aw.simulator):
                 if self.device == 53 and self.aw.hottop is None: # only start Hottop connection if there is not already one
@@ -13068,8 +13073,6 @@ class tgraphcanvas(QObject):
                 elif self.device == 138:
                     # connect Kaleido
                     from artisanlib.kaleido import KaleidoPort
-                    self.aw.kaleido = KaleidoPort()
-                    self.aw.kaleido.setLogging(self.device_logging)
                     kaleido_serial:SerialSettings|None = None
                     if self.aw.kaleidoSerial:
                         kaleido_serial = SerialSettings(
@@ -13080,10 +13083,21 @@ class tgraphcanvas(QObject):
                                 parity = self.aw.ser.parity,
                                 timeout = self.aw.ser.timeout,
                                 clear_HUPCL = False)
-                    self.aw.kaleido.start(self.mode, self.aw.kaleidoHost, self.aw.kaleidoPort,
-                        serial=kaleido_serial,
-                        connected_handler=lambda : self.aw.sendmessageSignal.emit(QApplication.translate('Message', '{} connected').format('Kaleido'),True,None),
-                        disconnected_handler=lambda : self.aw.sendmessageSignal.emit(QApplication.translate('Message', '{} disconnected').format('Kaleido'),True,None))
+                    kaleido_idle = self.aw.kaleidoIdle
+                    self.aw.kaleidoIdle = None
+                    if kaleido_idle is not None and kaleido_idle.resume(self.mode, kaleido_serial):
+                        # reuse the serial connection kept open on last OFF
+                        kaleido_idle.setLogging(self.device_logging)
+                        self.aw.kaleido = kaleido_idle
+                    else:
+                        if kaleido_idle is not None:
+                            kaleido_idle.stop()
+                        self.aw.kaleido = KaleidoPort()
+                        self.aw.kaleido.setLogging(self.device_logging)
+                        self.aw.kaleido.start(self.mode, self.aw.kaleidoHost, self.aw.kaleidoPort,
+                            serial=kaleido_serial,
+                            connected_handler=lambda : self.aw.sendmessageSignal.emit(QApplication.translate('Message', '{} connected').format('Kaleido'),True,None),
+                            disconnected_handler=lambda : self.aw.sendmessageSignal.emit(QApplication.translate('Message', '{} disconnected').format('Kaleido'),True,None))
                 elif self.device == 142:
                     try:
                         from artisanlib.ikawa import IKAWA_BLE
@@ -13296,7 +13310,9 @@ class tgraphcanvas(QObject):
 
                 # disconnect Kaleido
                 if not bool(self.aw.simulator) and self.device == 138 and self.aw.kaleido is not None:
-                    self.aw.kaleido.stop()
+                    # keep a serial connection open as the Kaleido M2 Lite does not answer anymore on a reopened port
+                    if self.aw.kaleido.stop(keep_serial=True):
+                        self.aw.kaleidoIdle = self.aw.kaleido
                     self.aw.kaleido = None
 
                 # disconnect IKAWA

@@ -29,10 +29,19 @@ modules that handle complex async communication and state management.
 """
 
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
 import pytest
+
+if TYPE_CHECKING:
+    import asyncio
+    from typing import Any
+
+    from artisanlib.atypes import SerialSettings
+    from artisanlib.kaleido import KaleidoPort
 
 
 @pytest.fixture(scope='session', autouse=True)
@@ -246,7 +255,598 @@ class TestKaleidoImplementationDetails:
             "def start(self, mode:str, host:str = '127.0.0.1', port:int = 80, path:str = 'ws',"
             in source_content
         )
-        assert 'def stop(self) -> None:' in source_content
+        assert 'def stop(self, keep_serial:bool = False) -> bool:' in source_content
+        assert 'def resume(self, mode:str, serial:SerialSettings|None) -> bool:' in source_content
+
+
+
+class TestKaleidoSerialKeepAlive:
+    """Test that a serial connection is kept open on stop(keep_serial=True) and reused by resume()."""
+
+    @staticmethod
+    def serial_settings(baudrate:int = 57600) -> 'SerialSettings':
+        from artisanlib.atypes import SerialSettings
+
+        return SerialSettings(port='/dev/null', baudrate=baudrate, bytesize=8, stopbits=1, parity='N', timeout=0.4, clear_HUPCL=False)
+
+    def connected_port(self, serial:'SerialSettings|None') -> 'KaleidoPort':
+        from unittest.mock import MagicMock
+
+        from artisanlib.kaleido import KaleidoPort
+
+        port = KaleidoPort()
+        port._running = True # pylint: disable=protected-access
+        port._serial = serial # pylint: disable=protected-access
+        port._asyncLoopThread = MagicMock() # pylint: disable=protected-access
+        port._state = {'sid': 0, 'TU': 'C', 'BT': 180.0} # pylint: disable=protected-access
+        return port
+
+    def test_stop_keeps_serial_connection(self) -> None:
+        from artisanlib.kaleido import KaleidoPort
+
+        port = self.connected_port(self.serial_settings())
+        with patch.object(KaleidoPort, 'send_request', return_value='x') as req:
+            assert port.stop(keep_serial=True)
+        req.assert_called_once_with('CL', 'AR', 'SN', 1.2, True) # end guard still sent on OFF
+        assert port._idle and port._running and port._asyncLoopThread is not None # pylint: disable=protected-access
+        assert port.get_state('BT') == -1 # stale readings cleared
+
+    def test_stop_closes_websocket_and_unconnected(self) -> None:
+        from artisanlib.kaleido import KaleidoPort
+
+        ws_port = self.connected_port(None)
+        unconnected_port = self.connected_port(self.serial_settings())
+        unconnected_port._state = {} # pylint: disable=protected-access
+        with patch.object(KaleidoPort, 'send_request', return_value='x'):
+            for port in (ws_port, unconnected_port):
+                assert not port.stop(keep_serial=True)
+                assert not port._idle and not port._running and port._asyncLoopThread is None # pylint: disable=protected-access
+
+    def test_stop_of_idle_port_closes_without_end_guard(self) -> None:
+        from artisanlib.kaleido import KaleidoPort
+
+        port = self.connected_port(self.serial_settings())
+        with patch.object(KaleidoPort, 'send_request', return_value='x') as req:
+            port.stop(keep_serial=True)
+            req.reset_mock()
+            assert not port.stop()
+        req.assert_not_called()
+        assert not port._running and port._asyncLoopThread is None # pylint: disable=protected-access
+
+    def test_resume_replays_start_sequence(self) -> None:
+        from artisanlib.kaleido import KaleidoPort
+
+        port = self.connected_port(self.serial_settings())
+        with patch.object(KaleidoPort, 'send_request', return_value='0') as req:
+            port.stop(keep_serial=True)
+            req.reset_mock()
+            assert port.resume('F', self.serial_settings())
+        # each message awaits its reply (send_request), none is fired without waiting (send_msg)
+        assert [c.args[:2] for c in req.call_args_list] == [('PI',), ('TU', 'F'), ('SC', 'AR')]
+        assert not port._idle and port._mode == 'F' # pylint: disable=protected-access
+
+    def test_resume_refused(self) -> None:
+        from artisanlib.kaleido import KaleidoPort
+
+        with patch.object(KaleidoPort, 'send_request', return_value='0'), patch.object(KaleidoPort, 'send_msg') as msg:
+            not_idle = self.connected_port(self.serial_settings())
+            assert not not_idle.resume('C', self.serial_settings())
+            settings_changed = self.connected_port(self.serial_settings())
+            settings_changed.stop(keep_serial=True)
+            assert not settings_changed.resume('C', self.serial_settings(9600))
+            assert not settings_changed.resume('C', None)
+        with patch.object(KaleidoPort, 'send_request', return_value=None), patch.object(KaleidoPort, 'send_msg'):
+            assert not settings_changed.resume('C', self.serial_settings()) # no ping answer
+            assert settings_changed._idle # pylint: disable=protected-access
+        msg.assert_not_called()
+
+    def test_idle_reader_ignores_silence(self) -> None:
+        import asyncio
+
+        async def run() -> None:
+            port = self.connected_port(self.serial_settings())
+            port._read_timeout = 0.01 # type: ignore[misc] # pylint: disable=protected-access
+            port._probe_timeout = 0.01 # type: ignore[misc] # pylint: disable=protected-access
+            port._idle = True # pylint: disable=protected-access
+            reader = asyncio.StreamReader()
+            task = asyncio.create_task(port.serial_handle_reads(reader))
+            await asyncio.sleep(0.1)
+            assert not task.done() # no timeout while idle
+            port._idle = False # pylint: disable=protected-access
+            await asyncio.sleep(0.1)
+            assert task.done()
+            assert isinstance(task.exception(), TimeoutError) # silence while sampling (and unanswered probes) triggers a reconnect
+
+        asyncio.run(run())
+
+
+class FakeRoaster:
+    """Writer end of a fake Kaleido serial link, replying on the reader like the machine does.
+
+    Replies are delivered in order, a message written within 1ms of the previous one is dropped,
+    and a None reply delay drops the message (like an unanswered request)."""
+
+    def __init__(self, reader:'asyncio.StreamReader', delays:'dict[str, list[float|None]]|None' = None, mute:bool = False) -> None:
+        self.reader = reader
+        self.delays:dict[str, list[float|None]] = delays or {}
+        self.mute = mute
+        self.written:list[str] = []
+        self.transport = self # writer.transport.close() on disconnect
+        self.closed = False
+        self._last_write = -1.0
+        self._last_reply = 0.0
+
+    def write(self, data:bytes) -> None:
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        msg = data.decode().strip()
+        self.written.append(msg)
+        dropped = now - self._last_write < 0.001
+        self._last_write = now
+        if self.mute or dropped:
+            return
+        tag, _, value = msg[2:-2].partition(' ')
+        delays = self.delays.get(tag)
+        delay = delays.pop(0) if delays else 0.005
+        if delay is None:
+            return
+        reply = {'PI': '{0}', 'TU': f'{{0,TU:{value}}}', 'SC': '{0,SN:K1}', 'RD': '{0,BT:180.5,ET:200.1}'}.get(tag, '{0}')
+        at = max(now + delay, self._last_reply + 0.002)
+        self._last_reply = at
+        loop.call_at(at, self.reader.feed_data, (reply + '\n').encode())
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        pass
+
+
+class TestKaleidoSerialRobustness:
+    """Handshake, in-place recovery and Bluetooth reset against a fake machine (not mocking the request layer)."""
+
+    @staticmethod
+    def fast_port(port_name:str = '/dev/null') -> 'KaleidoPort':
+        from artisanlib.atypes import SerialSettings
+        from artisanlib.kaleido import KaleidoPort
+
+        port = KaleidoPort()
+        port._running = True # pylint: disable=protected-access
+        port._serial = SerialSettings(port=port_name, baudrate=57600, bytesize=8, stopbits=1, parity='N', timeout=0.4, clear_HUPCL=False) # pylint: disable=protected-access
+        # timings scaled down by 10
+        port._ping_timeout = 0.12 # type: ignore[misc] # pylint: disable=protected-access
+        port._handshake_ping_timeout = 0.3 # type: ignore[misc] # pylint: disable=protected-access
+        port._init_timeout = 0.6 # type: ignore[misc] # pylint: disable=protected-access
+        port._read_timeout = 0.5 # type: ignore[misc] # pylint: disable=protected-access
+        port._probe_timeout = 0.25 # type: ignore[misc] # pylint: disable=protected-access
+        port._reconnect_delay = 0.01 # type: ignore[misc] # pylint: disable=protected-access
+        port._open_timeout = 0.6 # type: ignore[misc] # pylint: disable=protected-access
+        return port
+
+    @staticmethod
+    def handshake(port:'KaleidoPort', delays:'dict[str, list[float|None]]') -> tuple[FakeRoaster, BaseException|None]:
+        import asyncio
+
+        async def run() -> tuple[FakeRoaster, BaseException|None]:
+            reader = asyncio.StreamReader()
+            roaster = FakeRoaster(reader, delays)
+            try:
+                await port.serial_initialize(reader, cast('asyncio.StreamWriter', roaster), 'F')
+            except Exception as e: # pylint: disable=broad-except
+                return roaster, e
+            return roaster, None
+
+        return asyncio.run(run())
+
+    def test_handshake_waits_for_late_first_ping(self) -> None:
+        port = self.fast_port()
+        # the first ping reply arrives later than _ping_timeout, but within _handshake_ping_timeout
+        roaster, error = self.handshake(port, {'PI': [0.2]})
+        assert error is None
+        assert roaster.written == ['{[PI]}', '{[TU F]}', '{[SC AR]}'] # no resend, each awaiting its reply
+        assert port.get_state('TU') == 'F'
+
+    def test_handshake_skips_stale_ping_reply(self) -> None:
+        port = self.fast_port()
+        port._handshake_ping_timeout = 0.1 # type: ignore[misc] # pylint: disable=protected-access
+        # the first ping is answered so late that the ping is resent; its late reply must not be taken as the TU reply
+        roaster, error = self.handshake(port, {'PI': [0.15, 0.005]})
+        assert error is None
+        assert roaster.written == ['{[PI]}', '{[PI]}', '{[TU F]}', '{[SC AR]}']
+        assert port.get_state('TU') == 'F'
+        assert port.get_state('SN') == 'K1' # the SC reply
+
+    def test_handshake_retries_lost_tu(self) -> None:
+        port = self.fast_port()
+        roaster, error = self.handshake(port, {'TU': [None]})
+        assert error is None
+        assert roaster.written == ['{[PI]}', '{[TU F]}', '{[TU F]}', '{[SC AR]}']
+        assert port.get_state('TU') == 'F'
+
+    def test_handshake_without_answer_times_out(self) -> None:
+        port = self.fast_port()
+        roaster, error = self.handshake(port, {'PI': [None, None, None]})
+        assert isinstance(error, TimeoutError)
+        assert roaster.written == ['{[PI]}', '{[PI]}'] # each ping awaited 0.3s within the 0.6s init timeout
+
+    @staticmethod
+    def reading(port:'KaleidoPort', roaster_delays:'dict[str, list[float|None]]', mute_after:float|None, duration:float) -> tuple[FakeRoaster, 'asyncio.Task[None]']:
+        import asyncio
+
+        async def run() -> tuple[FakeRoaster, 'asyncio.Task[None]']:
+            reader = asyncio.StreamReader()
+            roaster = FakeRoaster(reader, roaster_delays, mute=mute_after == 0)
+            port._write_queue = asyncio.Queue() # pylint: disable=protected-access
+            read_task = asyncio.create_task(port.serial_handle_reads(reader))
+            write_task = asyncio.create_task(port.serial_handle_writes(cast('asyncio.StreamWriter', roaster), port._write_queue)) # pylint: disable=protected-access
+            await asyncio.sleep(duration)
+            write_task.cancel()
+            if not read_task.done():
+                read_task.cancel()
+            await asyncio.gather(read_task, write_task, return_exceptions=True)
+            return roaster, read_task
+
+        return asyncio.run(run())
+
+    def test_silence_is_probed_on_the_open_port(self) -> None:
+        port = self.fast_port()
+        port._state = {'sid': 0, 'TU': 'C'} # pylint: disable=protected-access
+        # the machine misses the first probe but answers the second one: the port is kept, nothing else is sent
+        roaster, task = self.reading(port, {'PI': [None]}, None, 1.2)
+        assert task.cancelled() # still reading, no reconnect
+        assert roaster.written[:2] == ['{[PI]}', '{[PI]}']
+        assert '{[SC AR]}' not in roaster.written
+        assert not roaster.closed
+
+    def test_missing_tu_is_requested_by_probe(self) -> None:
+        port = self.fast_port()
+        port._state = {'sid': 0} # pylint: disable=protected-access
+        roaster, task = self.reading(port, {}, None, 0.7)
+        assert task.cancelled()
+        assert roaster.written[0] == '{[TU C]}'
+        assert port.get_state('TU') == 'C'
+
+    def test_unanswered_probes_end_the_connection(self) -> None:
+        port = self.fast_port()
+        port._state = {'sid': 0, 'TU': 'C'} # pylint: disable=protected-access
+        roaster, task = self.reading(port, {}, 0, 1.6) # 0.5s silence + 3 probes of 0.25s
+        assert isinstance(task.exception(), TimeoutError)
+        assert roaster.written == ['{[PI]}', '{[PI]}', '{[PI]}']
+
+    def test_eof_ends_reading_at_once(self) -> None:
+        import asyncio
+
+        async def run() -> None:
+            port = self.fast_port()
+            reader = asyncio.StreamReader()
+            reader.feed_eof()
+            task = asyncio.create_task(port.serial_handle_reads(reader))
+            await asyncio.sleep(0.05)
+            assert task.done()
+            assert isinstance(task.exception(), ConnectionError)
+
+        asyncio.run(run())
+
+    @staticmethod
+    def connecting(port:'KaleidoPort', rfcomm:'tuple[str, int]|None', rfcomm_failures:int, duration:float) -> tuple[list[str], list[str]]:
+        import asyncio
+
+        from artisanlib.kaleido import KaleidoPort
+
+        events:list[str] = []
+        failures:list[int] = [rfcomm_failures]
+
+        async def fake_open(url:str, **_kwargs:'int|float|str') -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            events.append(f'serial {url}')
+            reader = asyncio.StreamReader()
+            return reader, cast('asyncio.StreamWriter', FakeRoaster(reader))
+
+        async def fake_rfcomm(address:str, channel_id:int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            events.append(f'rfcomm {address} {channel_id}')
+            if failures[0] > 0:
+                failures[0] -= 1
+                raise ConnectionError('RFCOMM channel 1 of aa failed to open (status 0xE00002BC)')
+            reader = asyncio.StreamReader()
+            return reader, cast('asyncio.StreamWriter', FakeRoaster(reader))
+
+        async def fake_lookup(_port:str) -> 'tuple[str, int]|None':
+            return rfcomm
+
+        statuses:list[str] = []
+
+        async def run() -> None:
+            assert port._serial is not None # pylint: disable=protected-access
+            task = asyncio.create_task(port.serial_connect(port._serial, # pylint: disable=protected-access
+                lambda: statuses.append('connected'), lambda: statuses.append('disconnected')))
+            await asyncio.sleep(duration)
+            port._running = False # pylint: disable=protected-access
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        with patch.object(KaleidoPort, 'open_serial_connection', staticmethod(fake_open)), \
+                patch('artisanlib.kaleido.rfcomm_lookup', fake_lookup), \
+                patch('artisanlib.kaleido.open_rfcomm_connection', fake_rfcomm):
+            asyncio.run(run())
+        return events, statuses
+
+    def test_bluetooth_port_connects_via_rfcomm_after_failed_opens(self) -> None:
+        port = self.fast_port('/dev/cu.Roaster_SRSv6')
+        port._rfcomm_retry_delay = 0.05 # type: ignore[misc] # pylint: disable=protected-access
+        events, statuses = self.connecting(port, ('aa-bb', 1), 2, 0.5)
+        assert events == ['rfcomm aa-bb 1'] * 3 # the serial port itself is never opened
+        assert statuses == ['disconnected', 'disconnected', 'connected']
+        assert port.get_state('TU') == 'C'
+
+    def test_other_port_connects_via_serial(self) -> None:
+        port = self.fast_port('/dev/ttyUSB0')
+        events, statuses = self.connecting(port, None, 0, 0.3)
+        assert events == ['serial /dev/ttyUSB0']
+        assert statuses == ['connected']
+
+
+class FakeIOBluetooth:
+    """Fake IOBluetooth and Foundation modules (installed into sys.modules) behaving like a paired Kaleido on RFCOMM.
+
+    Blocks added to the main operation queue run on a separate pump thread standing in for the main run loop,
+    and all channel callbacks are delivered there. open_complete is the status of the async open completion, None never completes."""
+
+    def __init__(self, open_status:int = 0, open_complete:int|None = 0, services:'list[tuple[int, int]]|None' = None, pump:bool = True) -> None:
+        import types
+        from queue import SimpleQueue
+        from unittest.mock import MagicMock
+
+        self.main_queue:SimpleQueue[Callable[[], object]|None] = SimpleQueue()
+        self.pump = pump
+        self.channels:list[MagicMock] = []
+        self.write_times:list[float] = []
+        fake = self
+
+        class NSObject:
+            @classmethod
+            def alloc(cls) -> 'NSObject':
+                return cls()
+
+            def init(self) -> 'NSObject':
+                return self
+
+        def open_channel(_channel:object, _channel_id:int, delegate:'Any') -> tuple[int, object]:
+            channel = MagicMock()
+            current:list[Any] = [delegate]
+
+            def write(data:bytes, length:int, _refcon:object) -> int:
+                from time import monotonic
+                fake.write_times.append(monotonic())
+                tag = data.decode()[2:4]
+                reply = {'TU': b'{0,TU:C}\n', 'SC': b'{0,SN:K1}\n', 'CL': b'{0,SN:K1}\n', 'RD': b'{0,BT:180.5,ET:200.1}\n'}.get(tag, b'{0}\n')
+                del length
+                fake.main_queue.put(lambda: current[0] and current[0].rfcommChannelWriteComplete_refcon_status_(channel, None, 0))
+                fake.main_queue.put(lambda: current[0] and current[0].rfcommChannelData_data_length_(channel, reply, len(reply)))
+                return 0
+
+            channel.writeAsync_length_refcon_.side_effect = write
+            channel.setDelegate_.side_effect = lambda d: current.__setitem__(0, d)
+            channel.closeChannel.return_value = 0
+            channel.delegate = current
+            fake.channels.append(channel)
+            if open_status == 0 and open_complete is not None:
+                fake.main_queue.put(lambda: current[0] and current[0].rfcommChannelOpenComplete_status_(channel, open_complete))
+            return open_status, channel
+
+        device = MagicMock()
+        device.name.return_value = 'Roaster_SRSv6'
+        device.addressString.return_value = 'f4-2d-c9-8b-bb-ca'
+        device.openRFCOMMChannelAsync_withChannelID_delegate_.side_effect = open_channel
+        service_mocks = []
+        for status, channel_id in (services or []):
+            service = MagicMock()
+            service.getRFCOMMChannelID_.return_value = (status, channel_id)
+            service_mocks.append(service)
+        device.services.return_value = service_mocks
+        self.device = device
+
+        self.iobluetooth = types.ModuleType('IOBluetooth')
+        self.iobluetooth.IOBluetoothDevice = MagicMock() # type: ignore[attr-defined]
+        self.iobluetooth.IOBluetoothDevice.pairedDevices.return_value = [device]
+        self.iobluetooth.IOBluetoothDevice.deviceWithAddressString_.return_value = device
+        self.foundation = types.ModuleType('Foundation')
+        self.foundation.NSObject = NSObject # type: ignore[attr-defined]
+        self.foundation.NSOperationQueue = MagicMock() # type: ignore[attr-defined]
+        self.foundation.NSOperationQueue.mainQueue.return_value.addOperationWithBlock_.side_effect = self.main_queue.put
+        self.foundation.NSDate = MagicMock() # type: ignore[attr-defined]
+        self.foundation.NSRunLoop = MagicMock() # type: ignore[attr-defined]
+        self.foundation.NSRunLoop.currentRunLoop.return_value.runUntilDate_.side_effect = lambda _date: self.run_pending()
+
+    # one turn of the main run loop when the test's own thread stands in for the main thread (pump=False)
+    def run_pending(self) -> None:
+        from queue import Empty
+        from time import sleep
+
+        while True:
+            try:
+                block = self.main_queue.get_nowait()
+            except Empty:
+                break
+            if block is not None:
+                block()
+        sleep(0.001)
+
+    def run_main(self) -> None:
+        block = self.main_queue.get()
+        while block is not None:
+            block()
+            block = self.main_queue.get()
+
+    @contextmanager
+    def installed(self) -> Generator[None]:
+        from threading import Thread
+
+        sys.modules.pop('artisanlib.kaleido_rfcomm_delegate', None) # bind the delegate to the fake Foundation
+        with patch.dict(sys.modules, {'IOBluetooth': self.iobluetooth, 'Foundation': self.foundation}):
+            main = Thread(target=self.run_main, daemon=True)
+            if self.pump:
+                main.start()
+            try:
+                yield
+            finally:
+                self.main_queue.put(None)
+                if self.pump:
+                    main.join(2)
+
+
+class TestKaleidoRfcomm:
+    """Test the RFCOMM transport selection and the stream adapter with IOBluetooth mocked (runs on any platform)."""
+
+    @staticmethod
+    def lookup(fake:'FakeIOBluetooth|None', port:str, system:str = 'Darwin', timeout:float = 2) -> 'tuple[str, int]|None':
+        import asyncio
+
+        from artisanlib.kaleido_rfcomm import rfcomm_lookup
+
+        with patch('artisanlib.kaleido_rfcomm.system', return_value=system):
+            if fake is None:
+                with patch.dict(sys.modules, {'IOBluetooth': None}):
+                    return asyncio.run(rfcomm_lookup(port, timeout))
+            with fake.installed():
+                return asyncio.run(rfcomm_lookup(port, timeout))
+
+    def test_selects_paired_bluetooth_device(self) -> None:
+        fake = FakeIOBluetooth(services=[(1, 0), (0, 3)])
+        assert self.lookup(fake, '/dev/cu.Roaster_SRSv6') == ('f4-2d-c9-8b-bb-ca', 3) # channel from the service record
+        assert self.lookup(fake, '/dev/tty.roaster-srsv6') == ('f4-2d-c9-8b-bb-ca', 3)
+        assert self.lookup(fake, '/dev/cu.OtherDevice') is None # not paired
+        assert self.lookup(fake, '/dev/ttyUSB0') is None # not a Bluetooth serial port
+        assert self.lookup(FakeIOBluetooth(), '/dev/cu.Roaster_SRSv6') == ('f4-2d-c9-8b-bb-ca', 1) # no service record: channel 1
+        assert self.lookup(None, '/dev/cu.Roaster_SRSv6') is None # pyobjc-framework-IOBluetooth missing
+        assert self.lookup(fake, 'COM3', 'Windows') is None
+        # the main run loop is not serviced: falls back to the serial port
+        assert self.lookup(FakeIOBluetooth(pump=False), '/dev/cu.Roaster_SRSv6', timeout=0.1) is None
+
+    def test_writer_streams_spaced_and_closes(self) -> None:
+        import asyncio
+
+        from artisanlib.kaleido_rfcomm import open_rfcomm_connection
+
+        fake = FakeIOBluetooth()
+
+        async def run() -> None:
+            reader, writer = await asyncio.wait_for(open_rfcomm_connection('f4-2d-c9-8b-bb-ca', 1), 2)
+            writer.write(b'{[PI]}\n')
+            writer.write(b'{[TU C]}\n') # back-to-back
+            await writer.drain()
+            assert await asyncio.wait_for(reader.readline(), 2) == b'{0}\n' # data -> readline
+            assert await asyncio.wait_for(reader.readline(), 2) == b'{0,TU:C}\n'
+            channel = fake.channels[0]
+            assert [c.args[:2] for c in channel.writeAsync_length_refcon_.call_args_list] == [(b'{[PI]}\n', 7), (b'{[TU C]}\n', 9)] # write passes through
+            assert fake.write_times[1] - fake.write_times[0] >= 0.009 # spaced on the main thread
+            writer.transport.close()
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), 2)
+            assert await asyncio.wait_for(reader.readline(), 2) == b'' # close -> EOF
+            channel.closeChannel.assert_called_once()
+            channel.setDelegate_.assert_called_once_with(None)
+
+        with fake.installed():
+            asyncio.run(run())
+
+    def test_remote_close_gives_eof_and_closes_channel(self) -> None:
+        import asyncio
+
+        from artisanlib.kaleido_rfcomm import open_rfcomm_connection
+
+        fake = FakeIOBluetooth()
+
+        async def run() -> None:
+            reader, writer = await asyncio.wait_for(open_rfcomm_connection('f4-2d-c9-8b-bb-ca', 1), 2)
+            channel = fake.channels[0]
+            delegate = channel.delegate[0]
+            fake.main_queue.put(lambda: delegate.rfcommChannelClosed_(channel)) # link lost
+            assert await asyncio.wait_for(reader.readline(), 2) == b''
+            await asyncio.wait_for(writer.wait_closed(), 2)
+            with pytest.raises(ConnectionError):
+                await writer.drain()
+            channel.closeChannel.assert_called_once()
+
+        with fake.installed():
+            asyncio.run(run())
+
+    def test_failed_open_raises_and_closes_channel(self) -> None:
+        import asyncio
+
+        from artisanlib.kaleido_rfcomm import open_rfcomm_connection
+
+        async def run() -> None:
+            with pytest.raises(ConnectionError, match='E00002BC'):
+                await asyncio.wait_for(open_rfcomm_connection('f4-2d-c9-8b-bb-ca', 1), 2)
+
+        for fake in (FakeIOBluetooth(open_complete=-536870212), FakeIOBluetooth(open_status=-536870212)):
+            with fake.installed():
+                asyncio.run(run())
+            fake.channels[0].closeChannel.assert_called_once()
+
+    def test_wait_on_main_runs_the_main_run_loop(self) -> None:
+        from concurrent.futures import Future
+
+        from artisanlib.kaleido_rfcomm import wait_on_main
+
+        fake = FakeIOBluetooth(pump=False)
+        future:Future[str] = Future()
+        fake.main_queue.put(lambda: future.set_result('ok'))
+        with fake.installed():
+            assert wait_on_main(future) == 'ok'
+
+    def test_off_on_from_the_main_thread_over_rfcomm(self) -> None:
+        # the test thread is the main thread and pumps the fake main run loop like the Qt GUI loop does
+        from time import monotonic
+
+        from artisanlib.async_comm import AsyncLoopThread
+        from artisanlib.atypes import SerialSettings
+        from artisanlib.kaleido import KaleidoPort
+
+        async def fake_lookup(_port:str) -> 'tuple[str, int]|None':
+            return ('f4-2d-c9-8b-bb-ca', 1)
+
+        fake = FakeIOBluetooth(pump=False)
+        serial = SerialSettings(port='/dev/cu.Roaster_SRSv6', baudrate=57600, bytesize=8, stopbits=1, parity='N', timeout=0.4, clear_HUPCL=False)
+        port = KaleidoPort()
+        # the module import test may have left a mocked AsyncLoopThread bound in artisanlib.kaleido
+        with fake.installed(), patch('artisanlib.kaleido.rfcomm_lookup', fake_lookup), patch('artisanlib.kaleido.AsyncLoopThread', AsyncLoopThread):
+            port.start('C', serial=serial)
+            deadline = monotonic() + 3
+            while port.get_state('TU') is None and monotonic() < deadline:
+                fake.run_pending()
+            assert port.getBTET()[2] == 0 # RD requested from the main thread gets its reply
+            assert port.getBTET()[0] == 180.5
+            assert port.stop(keep_serial=True) # CL AR answered while the main thread waits
+            assert port.resume('C', serial) # PI, TU, SC AR answered while the main thread waits
+            assert not port.stop()
+            deadline = monotonic() + 1
+            while not fake.channels[0].closeChannel.called and monotonic() < deadline:
+                fake.run_pending()
+        fake.channels[0].closeChannel.assert_called_once()
+        assert len(fake.channels) == 1 # one channel for the whole OFF/ON
+
+    def test_open_timeout_closes_pending_channel(self) -> None:
+        import asyncio
+
+        from artisanlib.kaleido_rfcomm import open_rfcomm_connection
+
+        fake = FakeIOBluetooth(open_complete=None) # the open never completes
+
+        async def run() -> None:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(open_rfcomm_connection('f4-2d-c9-8b-bb-ca', 1), 0.2)
+            await asyncio.sleep(0.1)
+
+        with fake.installed():
+            asyncio.run(run())
+        channel = fake.channels[0]
+        channel.closeChannel.assert_called_once()
+        assert channel.delegate[0] is None # a late open completion reaches nobody
 
 
 # NONSES GENERATED BY AI (and not type correct!)
